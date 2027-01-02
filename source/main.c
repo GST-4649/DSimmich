@@ -27,17 +27,26 @@
 #include <dswifi9.h>
 
 #include "qrcodegen.h"
+#include "ui.h"
 #include "tjpgd.h"
 
 #define CONFIG_DIR "sd:/dsimmich"
 #define CONFIG_PATH CONFIG_DIR "/config.txt"
 #define UPLOADED_PATH CONFIG_DIR "/uploaded.txt"
-#define PHOTO_ROOT "sd:/DCIM"
+#define PHOTO_ROOT_SD "sd:/DCIM"
+#define PHOTO_ROOT_NAND "nand2:/photo/DCIM"
+
+// Photo source: SD card DCIM, or system memory (NAND photo partition).
+static bool source_nand = false;
+static bool nand_ok = false;
+
+static const char *photo_root(void)
+{
+    return source_nand ? PHOTO_ROOT_NAND : PHOTO_ROOT_SD;
+}
 #define MAX_PHOTOS 512
 #define PATH_LEN 256
 
-static PrintConsole topScreen;
-static PrintConsole bottomScreen;
 
 static char cfg_server[192] = "";
 static char cfg_api_key[160] = "";
@@ -88,6 +97,8 @@ static bool load_config(void)
             snprintf(cfg_server, sizeof(cfg_server), "%s", line + 7);
         else if (strncmp(line, "api_key=", 8) == 0)
             snprintf(cfg_api_key, sizeof(cfg_api_key), "%s", line + 8);
+        else if (strncmp(line, "source=", 7) == 0)
+            source_nand = strcmp(line + 7, "nand") == 0;
     }
     fclose(f);
     return cfg_server[0] != '\0' && cfg_api_key[0] != '\0';
@@ -99,7 +110,8 @@ static bool save_config(void)
     FILE *f = fopen(CONFIG_PATH, "w");
     if (f == NULL)
         return false;
-    fprintf(f, "server=%s\napi_key=%s\n", cfg_server, cfg_api_key);
+    fprintf(f, "server=%s\napi_key=%s\nsource=%s\n", cfg_server, cfg_api_key,
+            source_nand ? "nand" : "sd");
     fclose(f);
     return true;
 }
@@ -196,9 +208,9 @@ typedef struct {
 // Parses http://host[:port][/base]. Returns false for https or bad input.
 static bool parse_server(const char *url, Server *out)
 {
-    if (strncmp(url, "http://", 7) != 0)
+    if (strncmp(url, "https://", 8) == 0)
         return false;
-    const char *p = url + 7;
+    const char *p = strncmp(url, "http://", 7) == 0 ? url + 7 : url;
 
     const char *slash = strchr(p, '/');
     const char *colon = strchr(p, ':');
@@ -429,7 +441,7 @@ static bool immich_pair_with_login(const char *server_url, const char *email,
     Server srv;
     if (!parse_server(server_url, &srv))
     {
-        printf("Bad server address.\nUse http://host:2283 form.\n");
+        ui_log("Bad server address. Use http://host:2283 form.");
         return false;
     }
 
@@ -442,7 +454,7 @@ static bool immich_pair_with_login(const char *server_url, const char *email,
              "{\"email\":\"%s\",\"password\":\"%s\"}", esc_email, esc_pass);
 
     static char resp[8192];
-    printf("Logging in...\n");
+    ui_log("Logging in...");
     int status = http_post_json(&srv, "/api/auth/login", json, NULL, NULL,
                                 resp, sizeof(resp));
     memset(json, 0, sizeof(json));
@@ -452,11 +464,11 @@ static bool immich_pair_with_login(const char *server_url, const char *email,
     if (status < 200 || status >= 300 ||
         !json_string(resp, "accessToken", token, sizeof(token)))
     {
-        printf("Login failed (HTTP %d).\n", status);
+        ui_log("Login failed (HTTP %d).", status);
         return false;
     }
 
-    printf("Creating API key...\n");
+    ui_log("Creating API key...");
     const char *key_json =
         "{\"name\":\"DSimmich\",\"permissions\":[\"asset.upload\"]}";
     status = http_post_json(&srv, "/api/api-keys", key_json, token, NULL,
@@ -468,7 +480,7 @@ static bool immich_pair_with_login(const char *server_url, const char *email,
         (!json_string(resp, "secret", secret, sizeof(secret)) &&
          !json_string(resp, "apiKey", secret, sizeof(secret))))
     {
-        printf("API key creation failed\n(HTTP %d).\n", status);
+        ui_log("API key creation failed (HTTP %d).", status);
         return false;
     }
 
@@ -482,7 +494,7 @@ static bool immich_pair_with_key(const char *server_url, const char *api_key)
     Server srv;
     if (!parse_server(server_url, &srv))
     {
-        printf("Bad server address.\nUse http://host:2283 form.\n");
+        ui_log("Bad server address. Use http://host:2283 form.");
         return false;
     }
     snprintf(cfg_server, sizeof(cfg_server), "%s", server_url);
@@ -491,8 +503,26 @@ static bool immich_pair_with_key(const char *server_url, const char *api_key)
 }
 
 // Uploads one photo. Returns HTTP status or -1.
+// Negative returns are stage codes, positive is the HTTP status:
+// -1 file, -2 connect, -3 send, -4 no response. Server message, if any,
+// lands in last_upload_error.
+static char last_upload_error[160] = "";
+
+static const char *upload_error_text(int status)
+{
+    switch (status)
+    {
+        case -1: return "file error";
+        case -2: return "connect failed";
+        case -3: return "send failed";
+        case -4: return "no response";
+        default: return "server error";
+    }
+}
+
 static int immich_upload(const Server *srv, const char *path)
 {
+    last_upload_error[0] = '\0';
     struct stat st;
     if (stat(path, &st) != 0)
         return -1;
@@ -537,7 +567,7 @@ static int immich_upload(const Server *srv, const char *path)
 
     int sfd = connect_server(srv);
     if (sfd < 0)
-        return -1;
+        return -2;
 
     char header[768];
     int header_len = snprintf(header, sizeof(header),
@@ -550,10 +580,12 @@ static int immich_upload(const Server *srv, const char *path)
         srv->base, srv->host, srv->port, cfg_api_key, boundary,
         content_length);
 
-    int status = -1;
+    int status = -3;
     FILE *f = fopen(path, "rb");
-    if (f != NULL && send_all(sfd, header, header_len) &&
-        send_all(sfd, pre, pre_len))
+    if (f == NULL)
+        status = -1;
+    else if (send_all(sfd, header, header_len) &&
+             send_all(sfd, pre, pre_len))
     {
         static unsigned char chunk[4096];
         size_t n;
@@ -570,6 +602,20 @@ static int immich_upload(const Server *srv, const char *path)
         {
             static char resp[4096];
             status = read_response(sfd, resp, sizeof(resp));
+            if (status < 0)
+                status = -4;
+            else if (status >= 300)
+            {
+                const char *body = strstr(resp, "\r\n\r\n");
+                if (body != NULL)
+                {
+                    snprintf(last_upload_error, sizeof(last_upload_error),
+                             "%s", body + 4);
+                    for (char *c = last_upload_error; *c != '\0'; c++)
+                        if (*c == '\n' || *c == '\r')
+                            *c = ' ';
+                }
+            }
         }
     }
     if (f != NULL)
@@ -580,50 +626,128 @@ static int immich_upload(const Server *srv, const char *path)
 
 // ------------------------------------------------------------------- Wi-Fi
 
-static bool wifi_connect(void)
+// Wifi_GetIPInfo writes through all four pointers; NULLs data-abort on hardware.
+static struct in_addr local_ip(void)
 {
-    printf("Connecting to Wi-Fi...\n");
-    printf("(saved console settings)\n\n");
+    struct in_addr gateway, mask, dns1, dns2;
+    return Wifi_GetIPInfo(&gateway, &mask, &dns1, &dns2);
+}
 
-    Wifi_EnableWifi();
-    Wifi_AutoConnect();
-
+// Waits for association after a connect call. Returns 1 connected,
+// 0 cannot connect, -1 cancelled.
+static int wifi_wait(void)
+{
     int old_status = -1;
-    int frames = 0;
-    while (frames < 60 * 45)
+    for (int frames = 0; frames < 60 * 25; frames++)
     {
         wait_vblank();
-        frames++;
-
         scanKeys();
         if (keysDown() & KEY_B)
-        {
-            printf("Cancelled.\n");
-            return false;
-        }
-
+            return -1;
         int status = Wifi_AssocStatus();
         if (status != old_status)
         {
-            if (status >= 0 && status <= ASSOCSTATUS_CANNOTCONNECT)
-                printf("%s\n", ASSOCSTATUS_STRINGS[status]);
+            if (status == ASSOCSTATUS_ACQUIRINGDHCP)
+                ui_log("Getting IP address...");
             old_status = status;
         }
         if (status == ASSOCSTATUS_ASSOCIATED)
-        {
-            struct in_addr ip = Wifi_GetIPInfo(NULL, NULL, NULL, NULL);
-            printf("Connected. IP: %s\n\n", inet_ntoa(ip));
-            return true;
-        }
+            return 1;
         if (status == ASSOCSTATUS_CANNOTCONNECT)
+            return 0;
+    }
+    return 0;
+}
+
+static bool wifi_connect(void)
+{
+    ui_bottom_hint("B: Cancel");
+    Wifi_EnableWifi();
+
+    // AutoConnect grabs the first known AP it finds, which can be a
+    // fridge or printer AP saved in a slot. Scan first, then try saved
+    // networks strongest-first, secured before open.
+    ui_log("Scanning for Wi-Fi...");
+    Wifi_ScanMode();
+    for (int frames = 0; frames < 60 * 6; frames++)
+    {
+        wait_vblank();
+        scanKeys();
+        if (keysDown() & KEY_B)
         {
-            printf("\nCannot connect.\n");
-            printf("Check the Wi-Fi settings\nin System Settings.\n");
-            printf("DSi slots 4-6 support WPA2.\n");
+            ui_log("Cancelled.");
             return false;
         }
     }
-    printf("Wi-Fi timed out.\n");
+
+    static Wifi_AccessPoint aps[24];
+    int count = 0;
+    int found = Wifi_GetNumAP();
+    for (int i = 0; i < found && count < 24; i++)
+    {
+        Wifi_AccessPoint ap;
+        if (Wifi_GetAPData(i, &ap) != WIFI_RETURN_OK || ap.ssid_len == 0)
+            continue;
+        if (!(ap.flags & WFLAG_APDATA_CONFIG_IN_WFC))
+            continue; // not saved in console settings; never try it
+        ap.ssid[ap.ssid_len] = '\0';
+        int slot = -1;
+        for (int j = 0; j < count; j++)
+            if (strcmp(aps[j].ssid, ap.ssid) == 0)
+                slot = j;
+        if (slot >= 0)
+        {
+            if (ap.rssi > aps[slot].rssi)
+                aps[slot] = ap;
+        }
+        else
+        {
+            aps[count++] = ap;
+        }
+    }
+    // Secured first, then strongest signal.
+    for (int i = 0; i < count; i++)
+        for (int j = i + 1; j < count; j++)
+        {
+            bool i_open = aps[i].security_type == AP_SECURITY_OPEN;
+            bool j_open = aps[j].security_type == AP_SECURITY_OPEN;
+            if ((i_open && !j_open) ||
+                (i_open == j_open && aps[j].rssi > aps[i].rssi))
+            {
+                Wifi_AccessPoint tmp = aps[i];
+                aps[i] = aps[j];
+                aps[j] = tmp;
+            }
+        }
+
+    int tried = 0;
+    for (int i = 0; i < count && tried < 6; i++)
+    {
+        // Only saved networks can work; ConnectWfcAP fails fast for
+        // networks that are not in the console settings.
+        ui_log("Trying %s", aps[i].ssid);
+        tried++;
+        if (Wifi_ConnectWfcAP(&aps[i]) != 0)
+            continue;
+        int result = wifi_wait();
+        if (result < 0)
+        {
+            ui_log("Cancelled.");
+            return false;
+        }
+        if (result > 0)
+        {
+            struct in_addr ip = local_ip();
+            ui_log("Connected. IP: %s", inet_ntoa(ip));
+            return true;
+        }
+        Wifi_DisconnectAP();
+    }
+
+    if (count == 0)
+        ui_log("No saved network in range.");
+    else
+        ui_log("Cannot connect.");
     return false;
 }
 
@@ -705,72 +829,60 @@ static bool form_field(const char *body, const char *field, char *out,
     return false;
 }
 
+// QR in a white card on the bottom screen, Cancel pill below it.
 static void draw_qr_bottom(const char *text)
 {
     static uint8_t qrcode[qrcodegen_BUFFER_LEN_MAX];
     static uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
+    ui_bg(ui_bottom);
+    ui_card(ui_bottom, 50, 4, 156, 156);
+    ui_pill_small(ui_bottom, 68, 164, 120, 24, "Cancel", false);
     if (!qrcodegen_encodeText(text, temp, qrcode, qrcodegen_Ecc_MEDIUM,
                               qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX,
                               qrcodegen_Mask_AUTO, true))
         return;
 
     int size = qrcodegen_getSize(qrcode);
-    int scale = 150 / (size + 8);
+    int scale = 144 / (size + 8);
     if (scale < 1)
         scale = 1;
     int drawn = (size + 8) * scale;
     int ox = (256 - drawn) / 2;
-    int oy = (160 - drawn) / 2;
-
-    videoSetModeSub(MODE_5_2D);
-    vramSetBankC(VRAM_C_SUB_BG);
-    int bg = bgInitSub(3, BgType_Bmp8, BgSize_B8_256x256, 0, 0);
-    BG_PALETTE_SUB[0] = RGB15(31, 31, 31);
-    BG_PALETTE_SUB[1] = RGB15(0, 0, 0);
-    uint16_t *gfx = bgGetGfxPtr(bg);
-
-    // Bmp8 pixels are packed two per u16, low byte first.
-    for (int y = 0; y < 192; y++)
-    {
-        for (int x = 0; x < 256; x += 2)
-        {
-            int px[2];
-            for (int k = 0; k < 2; k++)
-            {
-                int mx = (x + k - ox) / scale - 4;
-                int my = (y - oy) / scale - 4;
-                bool dark = false;
-                if (x + k >= ox && y >= oy && mx >= 0 && my >= 0 &&
-                    mx < size && my < size)
-                    dark = qrcodegen_getModule(qrcode, mx, my);
-                px[k] = dark ? 1 : 0;
-            }
-            gfx[(y * 256 + x) / 2] = px[0] | (px[1] << 8);
-        }
-    }
-
-    // Cancel bar along the bottom: tap it to leave pairing.
-    for (int y = 164; y < 192; y++)
-        for (int x = 0; x < 256; x += 2)
-        {
-            bool border = (y == 164 || y == 191 || x == 0 || x == 254);
-            int px = border ? 0 : 1;
-            gfx[(y * 256 + x) / 2] = px | (px << 8);
-        }
+    int oy = 4 + (156 - drawn) / 2;
+    for (int my = 0; my < size; my++)
+        for (int mx = 0; mx < size; mx++)
+            if (qrcodegen_getModule(qrcode, mx, my))
+                ui_rect(ui_bottom, ox + (mx + 4) * scale,
+                        oy + (my + 4) * scale, scale, scale, COL_INK);
 }
 
-static void restore_bottom_console(void)
+static void pairing_draw_top(const char *ip_str, int code)
 {
-    videoSetModeSub(MODE_0_2D);
-    vramSetBankC(VRAM_C_SUB_BG);
-    consoleInit(&bottomScreen, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 3,
-                false, true);
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, "Set up DSimmich");
+    y += ui_text_wrap(ui_top, &font12, 14, y, 228, COL_INK,
+                      "Scan the QR code with your phone camera, then sign "
+                      "in to Immich.");
+    y += 10;
+    ui_text(ui_top, &font12, 14, y, COL_MUTED, "Pairing code");
+    y += 18;
+    char spaced[32];
+    snprintf(spaced, sizeof(spaced), "%d %d %d %d %d %d", code / 100000 % 10,
+             code / 10000 % 10, code / 1000 % 10, code / 100 % 10,
+             code / 10 % 10, code % 10);
+    ui_text(ui_top, &font28b, 14, y, COL_BLUE_D, spaced);
+    y += 46;
+    char url[64];
+    snprintf(url, sizeof(url), "http://%s/", ip_str);
+    ui_text(ui_top, &font12b, 14, y, COL_INK, url);
+    ui_text(ui_top, &font10, 14, 172, COL_MUTED,
+            "Your password is never stored.");
 }
 
 // Runs the pairing server until paired or B is pressed.
 static bool pairing_mode(void)
 {
-    struct in_addr ip = Wifi_GetIPInfo(NULL, NULL, NULL, NULL);
+    struct in_addr ip = local_ip();
     char ip_str[32];
     snprintf(ip_str, sizeof(ip_str), "%s", inet_ntoa(ip));
 
@@ -780,21 +892,15 @@ static bool pairing_mode(void)
     char url[96];
     snprintf(url, sizeof(url), "http://%s/?code=%06d", ip_str, code);
 
-    consoleSelect(&topScreen);
-    consoleClear();
-    printf("DSimmich setup\n\n");
-    printf("On your phone, open:\n\n  http://%s/\n\n", ip_str);
-    printf("Pairing code: %06d\n\n", code);
-    printf("Or scan the QR code.\n\n");
-    printf("Press B, or tap the black\nbar below the QR, to cancel.\n");
+    pairing_draw_top(ip_str, code);
 
     draw_qr_bottom(url);
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0)
     {
-        restore_bottom_console();
-        printf("Cannot open socket.\n");
+        ui_log_clear("Set up DSimmich");
+        ui_log("Cannot open socket.");
         return false;
     }
 
@@ -810,8 +916,8 @@ static bool pairing_mode(void)
         listen(server_fd, 4) != 0)
     {
         close(server_fd);
-        restore_bottom_console();
-        printf("Cannot start setup server.\n");
+        ui_log_clear("Set up DSimmich");
+        ui_log("Cannot start setup server.");
         return false;
     }
 
@@ -912,10 +1018,9 @@ static bool pairing_mode(void)
             }
             else
             {
-                restore_bottom_console();
-                consoleSelect(&topScreen);
-                consoleClear();
-                printf("Pairing...\n\n");
+                ui_bottom_hint(NULL);
+                ui_log_clear("Pairing");
+                ui_log("Pairing...");
 
                 bool ok;
                 if (f_apikey[0] != '\0')
@@ -930,15 +1035,14 @@ static bool pairing_mode(void)
                     paired = true;
                     done = true;
                     reply = "Paired. You can close this page.";
-                    printf("\nPaired with %s\n", cfg_server);
+                    ui_log("Paired with %s", cfg_server);
                 }
                 else
                 {
                     reply = "Pairing failed. Check the DSi screen, "
                             "then try again.";
+                    ui_log("Try again, or press B to cancel.");
                     draw_qr_bottom(url);
-                    consoleSelect(&topScreen);
-                    printf("\nTry again, or press B.\n");
                 }
             }
 
@@ -960,7 +1064,7 @@ static bool pairing_mode(void)
     }
 
     close(server_fd);
-    restore_bottom_console();
+    ui_bottom_hint(NULL);
     return paired;
 }
 
@@ -974,7 +1078,7 @@ static long photo_sizes[MAX_PHOTOS];
 static int scan_photos(void)
 {
     photo_count = 0;
-    scan_dir(PHOTO_ROOT, 0);
+    scan_dir(photo_root(), 0);
     int new_count = 0;
     for (int i = 0; i < photo_count; i++)
     {
@@ -1009,19 +1113,23 @@ static bool touch_tap(int *x, int *y)
     return true;
 }
 
-// One touch button: 3 console rows tall (24 px), full width.
-static void draw_button(const char *label, bool highlighted)
+// Pill buttons on the bottom screen (256x192). Geometry is per screen.
+typedef struct {
+    int x, y, w, h;
+    const char *label;
+} Btn;
+
+static void draw_btns(const Btn *btns, int count, int highlight)
 {
-    printf("+----------------------------+\n");
-    printf("| %s %-24.24s |\n", highlighted ? ">" : " ", label);
-    printf("+----------------------------+\n");
+    ui_bg(ui_bottom);
+    for (int i = 0; i < count; i++)
+        ui_pill(ui_bottom, btns[i].x, btns[i].y, btns[i].w, btns[i].h,
+                btns[i].label, i == highlight);
 }
 
-// Waits for a menu choice. Buttons start at console row first_row on the
-// bottom screen. Returns button index, or -1 for B, -2 for START.
-// D-pad moves the highlight (kept in *highlight), A activates it.
-// Direct shortcut keys are handled by the caller before calling this.
-static int wait_button(int count, int first_row, int *highlight)
+// Waits for a choice. Returns button index, or -1 B, -2 START, -4 L, -5 R.
+// D-pad moves the highlight in a grid of cols columns, A activates it.
+static int wait_choice(const Btn *btns, int count, int cols, int *highlight)
 {
     while (1)
     {
@@ -1033,55 +1141,123 @@ static int wait_button(int count, int first_row, int *highlight)
             return -1;
         if (keys & KEY_START)
             return -2;
-        if (keys & KEY_UP)
+        if (keys & KEY_L)
+            return -4;
+        if (keys & KEY_R)
+            return -5;
+        int move = 0;
+        if (keys & KEY_LEFT)
+            move = -1;
+        else if (keys & KEY_RIGHT)
+            move = 1;
+        else if (keys & KEY_UP)
+            move = -cols;
+        else if (keys & KEY_DOWN)
+            move = cols;
+        if (move != 0)
         {
-            *highlight = (*highlight + count - 1) % count;
-            return -3; // redraw
-        }
-        if (keys & KEY_DOWN)
-        {
-            *highlight = (*highlight + 1) % count;
-            return -3;
+            int old = *highlight;
+            int next = old + move;
+            if (next < 0)
+                next += count;
+            if (next >= count)
+                next -= count;
+            *highlight = next;
+            ui_pill(ui_bottom, btns[old].x, btns[old].y, btns[old].w,
+                    btns[old].h, btns[old].label, false);
+            ui_pill(ui_bottom, btns[next].x, btns[next].y, btns[next].w,
+                    btns[next].h, btns[next].label, true);
         }
         if (keys & KEY_A)
             return *highlight;
 
         int tx, ty;
         if (touch_tap(&tx, &ty))
-        {
-            int row = ty / 8;
-            int index = (row - first_row) / 3;
-            if (index >= 0 && index < count)
-            {
-                *highlight = index;
-                return index;
-            }
-        }
+            for (int i = 0; i < count; i++)
+                if (tx >= btns[i].x && tx < btns[i].x + btns[i].w &&
+                    ty >= btns[i].y && ty < btns[i].y + btns[i].h)
+                {
+                    *highlight = i;
+                    return i;
+                }
     }
+}
+
+// Waits for A, B, START, or a tap.
+static void wait_press(void)
+{
+    while (1)
+    {
+        wait_vblank();
+        scanKeys();
+        int tx, ty;
+        if ((keysDown() & (KEY_A | KEY_B | KEY_START)) || touch_tap(&tx, &ty))
+            return;
+    }
+}
+
+// Simple message screen: card on top, Continue pill below.
+static void msg_screen(const char *title, const char *body)
+{
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, title);
+    ui_card(ui_top, 10, y, 236, 192 - y - 10);
+    ui_text_wrap(ui_top, &font12, 20, y + 10, 216, COL_INK, body);
+    ui_bg(ui_bottom);
+    ui_pill(ui_bottom, 58, 70, 140, 52, "Continue", true);
+    wait_press();
 }
 
 static bool confirm_upload(int count)
 {
+    char title[48], body[256];
+    snprintf(title, sizeof(title), "Upload %d photo%s?", count,
+             count == 1 ? "" : "s");
+    snprintf(body, sizeof(body), "Server: %s\n\nSource: %s", cfg_server,
+             source_nand ? "System memory" : "SD card");
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, title);
+    ui_card(ui_top, 10, y, 236, 192 - y - 10);
+    ui_text_wrap(ui_top, &font12, 20, y + 10, 216, COL_INK, body);
+
+    const Btn btns[] = {
+        {28, 36, 200, 52, "Upload"},
+        {28, 104, 200, 52, "Cancel"},
+    };
     int highlight = 0;
+    draw_btns(btns, 2, highlight);
     while (1)
     {
-        consoleSelect(&topScreen);
-        consoleClear();
-        printf("Upload %d photo%s?\n\n", count, count == 1 ? "" : "s");
-        printf("Server:\n%s\n\n", cfg_server);
-        printf("A: Upload    B: Cancel\n");
-
-        consoleSelect(&bottomScreen);
-        consoleClear();
-        printf("\n");
-        draw_button("Upload", highlight == 0);
-        draw_button("Cancel", highlight == 1);
-
-        int choice = wait_button(2, 1, &highlight);
-        if (choice == -3)
+        int choice = wait_choice(btns, 2, 1, &highlight);
+        if (choice <= -3)
             continue;
         return choice == 0;
     }
+}
+
+static void sync_draw(int done, int total, const char *current,
+                      int uploaded, int failed)
+{
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, "Uploading");
+    y += ui_text_wrap(ui_top, &font12, 14, y, 228, COL_MUTED, cfg_server);
+    y += 12;
+    ui_progress(ui_top, 14, y, 228, 18,
+                total > 0 ? done * 1000 / total : 0);
+    y += 28;
+    char line[96];
+    snprintf(line, sizeof(line), "%d of %d", done, total);
+    ui_text(ui_top, &font15b, 14, y, COL_INK, line);
+    snprintf(line, sizeof(line), "%d done, %d failed", uploaded, failed);
+    ui_text(ui_top, &font12, 14 + 90, y + 3, COL_MUTED, line);
+    y += 30;
+    if (current)
+        ui_text_wrap(ui_top, &font12, 14, y, 228, COL_INK, current);
+
+    ui_bg(ui_bottom);
+    ui_pill(ui_bottom, 28, 70, 200, 52, "Cancel upload", false);
+    ui_text_center(ui_bottom, &font10, 128, 134, COL_MUTED,
+                   "Stops between photos");
 }
 
 static void sync_selected(void)
@@ -1089,10 +1265,11 @@ static void sync_selected(void)
     Server srv;
     if (!parse_server(cfg_server, &srv))
     {
-        consoleSelect(&topScreen);
-        consoleClear();
-        printf("Saved server address is bad:\n%s\n\n", cfg_server);
-        printf("Use Setup to pair again.\n");
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "Saved server address is bad:\n%s\n\nUse Setup to pair "
+                 "again.", cfg_server);
+        msg_screen("Upload", body);
         return;
     }
 
@@ -1102,40 +1279,46 @@ static void sync_selected(void)
     if (!confirm_upload(total))
         return;
 
-    consoleSelect(&bottomScreen);
-    consoleClear();
-    printf("\n\n\n\n\n\n\n\n");
-    draw_button("Cancel upload", true);
-
-    consoleSelect(&topScreen);
-    consoleClear();
-    printf("Uploading to %s\n\n", cfg_server);
-
     int done = 0, uploaded = 0, failed = 0;
     bool cancelled = false;
+    static char failed_names[16][64];
+    static int failed_status[16];
+    mkdir(CONFIG_DIR, 0777);
+    FILE *log = fopen(CONFIG_DIR "/last-sync.txt", "w");
+    sync_draw(0, total, NULL, 0, 0);
     for (int i = 0; i < photo_count && !cancelled; i++)
     {
         if (!photo_selected[i])
             continue;
 
         const char *name = strrchr(photo_paths[i], '/');
-        printf("[%d/%d] %s ... ", done + 1, total,
-               name ? name + 1 : photo_paths[i]);
+        name = name ? name + 1 : photo_paths[i];
+        sync_draw(done, total, name, uploaded, failed);
 
         int status = immich_upload(&srv, photo_paths[i]);
         if (status == 200 || status == 201)
         {
-            printf("%s\n", status == 200 ? "already there" : "done");
             mark_uploaded(photo_paths[i], photo_sizes[i]);
             photo_is_new[i] = false;
             uploaded++;
+            if (log != NULL)
+                fprintf(log, "%s HTTP %d\n", name, status);
         }
         else
         {
-            printf("FAILED (HTTP %d)\n", status);
+            if (failed < 16)
+            {
+                snprintf(failed_names[failed], sizeof(failed_names[0]),
+                         "%s", name);
+                failed_status[failed] = status;
+            }
+            if (log != NULL)
+                fprintf(log, "%s FAILED %d %s %s\n", name, status,
+                        upload_error_text(status), last_upload_error);
             failed++;
         }
         done++;
+        sync_draw(done, total, name, uploaded, failed);
 
         // Cancel between photos: B or tap the bottom button.
         scanKeys();
@@ -1145,29 +1328,58 @@ static void sync_selected(void)
         wait_vblank();
     }
 
-    printf("\n%s\n", cancelled ? "Cancelled." : "Finished.");
-    printf("Uploaded: %d  Failed: %d\n", uploaded, failed);
-    if (done < total)
-        printf("Not attempted: %d\n", total - done);
-    printf("\nPress A or tap to continue.\n");
-
-    while (1)
+    if (log != NULL)
     {
-        wait_vblank();
-        scanKeys();
-        int tx, ty;
-        if ((keysDown() & (KEY_A | KEY_B | KEY_START)) || touch_tap(&tx, &ty))
-            break;
+        fprintf(log, "Uploaded: %d Failed: %d\n", uploaded, failed);
+        fclose(log);
     }
+
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, cancelled ? "Cancelled" : "Finished");
+    ui_card(ui_top, 10, y, 236, 192 - y - 10);
+    int cy = y + 10;
+    char line[128];
+    snprintf(line, sizeof(line), "Uploaded: %d    Failed: %d", uploaded,
+             failed);
+    ui_text(ui_top, &font15b, 20, cy, COL_INK, line);
+    cy += 28;
+    for (int i = 0; i < failed && i < 5; i++)
+    {
+        snprintf(line, sizeof(line), "%s: %d %s", failed_names[i],
+                 failed_status[i], upload_error_text(failed_status[i]));
+        ui_text(ui_top, &font12, 20, cy, COL_RED, line);
+        cy += 19;
+    }
+    if (failed > 5)
+    {
+        snprintf(line, sizeof(line), "...and %d more, see log", failed - 5);
+        ui_text(ui_top, &font12, 20, cy, COL_MUTED, line);
+        cy += 19;
+    }
+    if (failed > 0)
+    {
+        ui_text(ui_top, &font10, 20, cy, COL_MUTED,
+                "Log: dsimmich/last-sync.txt");
+        cy += 16;
+    }
+    if (done < total)
+    {
+        snprintf(line, sizeof(line), "Not attempted: %d", total - done);
+        ui_text(ui_top, &font12, 20, cy, COL_MUTED, line);
+    }
+    ui_bg(ui_bottom);
+    ui_pill(ui_bottom, 58, 70, 140, 52, "Continue", true);
+    wait_press();
 }
 
 // ------------------------------------------------------------------ preview
 
-// JPEG preview on the top screen via TJpgDec (vendored, ChaN). DSi photos
-// are 640x480; scale 2 gives 160x120, centered in 256x192.
+// JPEG preview via TJpgDec (vendored, ChaN), decoded into a 160x120 RAM
+// cache and blitted into the top framebuffer. DSi photos are 640x480.
 static FILE *preview_file;
-static uint16_t *preview_gfx;
-static int preview_ox, preview_oy;
+static uint16_t preview_cache[160 * 120];
+static int preview_w, preview_h;
+static int preview_shown_index = -1;
 
 static size_t preview_input(JDEC *jd, uint8_t *buff, size_t nbyte)
 {
@@ -1181,73 +1393,30 @@ static int preview_output(JDEC *jd, void *bitmap, JRECT *rect)
 {
     (void)jd;
     const uint16_t *src = (const uint16_t *)bitmap;
-    int w = rect->right - rect->left + 1;
     for (int y = rect->top; y <= rect->bottom; y++)
-    {
         for (int x = rect->left; x <= rect->right; x++)
         {
             uint16_t px = *src++;
-            int dx = preview_ox + x;
-            int dy = preview_oy + y;
-            if (dx < 0 || dx >= 256 || dy < 0 || dy >= 192)
+            if (x < 0 || x >= 160 || y < 0 || y >= 120)
                 continue;
             // RGB565 to DS BGR555 with alpha bit
             uint16_t r = (px >> 11) & 31;
             uint16_t g = (px >> 6) & 31;
             uint16_t b = px & 31;
-            preview_gfx[dy * 256 + dx] = 0x8000 | (b << 10) | (g << 5) | r;
+            preview_cache[y * 160 + x] = 0x8000 | (b << 10) | (g << 5) | r;
         }
-        (void)w;
-    }
     return 1;
 }
 
-static void restore_top_console(void)
-{
-    vramSetBankB(VRAM_B_LCD);
-    videoSetMode(MODE_0_2D);
-    vramSetBankA(VRAM_A_MAIN_BG);
-    consoleInit(&topScreen, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0,
-                true, true);
-}
-
-// Preview mode: bitmap layer over the top console. Image occupies the top
-// 120 rows, transparent below so squished info text shows through.
-static int preview_shown_index = -1;
-
-static void preview_mode_enter(void)
-{
-    videoSetMode(MODE_5_2D);
-    vramSetBankA(VRAM_A_MAIN_BG);
-    consoleInit(&topScreen, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0,
-                true, true);
-    // Bitmap in VRAM bank B (128 KB in), console stays in bank A: no overlap.
-    vramSetBankB(VRAM_B_MAIN_BG_0x06020000);
-    int bg = bgInit(3, BgType_Bmp16, BgSize_B16_256x256, 8, 0);
-    bgSetPriority(bg, 0);
-    bgSetPriority(0, 3);
-    preview_gfx = bgGetGfxPtr(bg);
-    for (int i = 0; i < 256 * 192; i++)
-        preview_gfx[i] = 0; // transparent
-    preview_shown_index = -1;
-}
-
-static void preview_mode_exit(void)
-{
-    restore_top_console();
-    preview_shown_index = -1;
-}
-
-// Decodes photo index into the top 120 rows. No-op if already shown.
-static void preview_mode_show(int index)
+// Decodes photo index into the cache. No-op if already decoded.
+static void preview_decode(int index)
 {
     if (index == preview_shown_index)
         return;
     preview_shown_index = index;
-
-    for (int y = 0; y < 120; y++)
-        for (int x = 0; x < 256; x++)
-            preview_gfx[y * 256 + x] = 0x8000; // opaque black
+    preview_w = preview_h = 0;
+    for (int i = 0; i < 160 * 120; i++)
+        preview_cache[i] = 0x8000; // black
 
     preview_file = fopen(photo_paths[index], "rb");
     if (preview_file == NULL)
@@ -1257,15 +1426,125 @@ static void preview_mode_show(int index)
     if (jd_prepare(&jd, preview_input, work, sizeof(work), NULL) == JDR_OK)
     {
         int scale = 0;
-        while (((jd.width >> scale) > 256 || (jd.height >> scale) > 120) &&
+        while (((jd.width >> scale) > 160 || (jd.height >> scale) > 120) &&
                scale < 3)
             scale++;
-        preview_ox = (256 - (jd.width >> scale)) / 2;
-        preview_oy = (120 - (jd.height >> scale)) / 2;
+        preview_w = jd.width >> scale;
+        preview_h = jd.height >> scale;
         jd_decomp(&jd, preview_output, scale);
     }
     fclose(preview_file);
     preview_file = NULL;
+}
+
+static const char *photo_name(int i)
+{
+    const char *name = strrchr(photo_paths[i], '/');
+    return name ? name + 1 : photo_paths[i];
+}
+
+static void picker_draw_top(int highlight, int new_count, bool preview_on)
+{
+    ui_bg(ui_top);
+    if (preview_on && photo_count > 0)
+    {
+        preview_decode(highlight);
+        int ox = (256 - 160) / 2, oy = 6;
+        ui_fill_round(ui_top, ox - 3, oy - 3, 166, 126, 6, COL_CARD);
+        ui_border_round(ui_top, ox - 3, oy - 3, 166, 126, 6, COL_BORDER);
+        int ix = ox + (160 - preview_w) / 2;
+        int iy = oy + (120 - preview_h) / 2;
+        for (int y = 0; y < preview_h; y++)
+            for (int x = 0; x < preview_w; x++)
+                ui_top[(iy + y) * 256 + ix + x] = preview_cache[y * 160 + x];
+        char line[96];
+        ui_text(ui_top, &font15b, 14, 138, COL_INK, photo_name(highlight));
+        snprintf(line, sizeof(line), "%ld KB, %s",
+                 photo_sizes[highlight] / 1024,
+                 photo_is_new[highlight] ? "new" : "already uploaded");
+        ui_text(ui_top, &font12, 14, 162,
+                photo_is_new[highlight] ? COL_GREEN : COL_MUTED, line);
+        snprintf(line, sizeof(line), "%d photos, %d new, %d selected",
+                 photo_count, new_count, selected_count());
+        ui_text(ui_top, &font10, 14, 176, COL_MUTED, line);
+        return;
+    }
+
+    int y = ui_header(ui_top, "Choose photos");
+    ui_card(ui_top, 10, y, 236, 96);
+    char line[96];
+    int cy = y + 10;
+    ui_circle(ui_top, 26, cy + 8, 6, UI_RGB(15, 20, 27));
+    snprintf(line, sizeof(line), "%d photos on %s", photo_count,
+             source_nand ? "system memory" : "SD card");
+    ui_text(ui_top, &font12, 42, cy, COL_INK, line);
+    cy += 24;
+    ui_circle(ui_top, 26, cy + 8, 6, COL_BLUE);
+    snprintf(line, sizeof(line), "%d new", new_count);
+    ui_text(ui_top, &font12, 42, cy, COL_INK, line);
+    cy += 24;
+    ui_circle(ui_top, 26, cy + 8, 6, COL_GREEN);
+    snprintf(line, sizeof(line), "%d selected", selected_count());
+    ui_text(ui_top, &font12, 42, cy, COL_INK, line);
+    cy += 32;
+    if (photo_count > 0)
+    {
+        ui_text(ui_top, &font15b, 14, cy, COL_INK, photo_name(highlight));
+        snprintf(line, sizeof(line), "%ld KB, %s",
+                 photo_sizes[highlight] / 1024,
+                 photo_is_new[highlight] ? "new" : "already uploaded");
+        ui_text(ui_top, &font12, 14, cy + 24,
+                photo_is_new[highlight] ? COL_GREEN : COL_MUTED, line);
+    }
+    else
+    {
+        snprintf(line, sizeof(line), "No photos in %s", photo_root());
+        ui_text_wrap(ui_top, &font12, 14, cy, 228, COL_INK, line);
+    }
+    ui_text(ui_top, &font10, 14, 176, COL_MUTED,
+            "SELECT: preview    START: upload    B: back");
+}
+
+static void picker_draw_bottom(int highlight, int window_start, int window_size)
+{
+    ui_bg(ui_bottom);
+    for (int row = 0; row < window_size; row++)
+    {
+        int i = window_start + row;
+        if (i >= photo_count)
+            break;
+        int y = 4 + row * 30;
+        if (i == highlight)
+        {
+            ui_fill_round(ui_bottom, 6, y, 244, 28, 14, COL_ROW_HL);
+            ui_border_round(ui_bottom, 6, y, 244, 28, 14, COL_BLUE);
+        }
+        int cx = 24, cy = y + 14;
+        if (photo_selected[i])
+        {
+            ui_circle(ui_bottom, cx, cy, 9, COL_GREEN);
+            // White check mark, two strokes.
+            for (int t = 0; t < 4; t++)
+            {
+                ui_rect(ui_bottom, cx - 5 + t, cy + t - 1, 2, 2, COL_CARD);
+                ui_rect(ui_bottom, cx - 1 + t, cy + 2 - t, 2, 2, COL_CARD);
+            }
+        }
+        else
+        {
+            ui_circle(ui_bottom, cx, cy, 9, COL_CARD);
+            ui_ring(ui_bottom, cx, cy, 9, COL_BORDER);
+        }
+        ui_text(ui_bottom, &font12b, 42, y + 6, COL_INK, photo_name(i));
+        const char *tag = photo_is_new[i] ? "new" : "uploaded";
+        ui_text(ui_bottom, &font10,
+                244 - ui_text_width(&font10, tag), y + 8,
+                photo_is_new[i] ? COL_GREEN : COL_MUTED, tag);
+    }
+    ui_pill_small(ui_bottom, 6, 162, 58, 24, "Upload", true);
+    ui_pill_small(ui_bottom, 68, 162, 58, 24, "All new", false);
+    ui_pill_small(ui_bottom, 130, 162, 52, 24, "None", false);
+    ui_pill_small(ui_bottom, 186, 162, 64, 24, "Back", false);
 }
 
 // Photo picker: tap rows to toggle, D-pad + A also works.
@@ -1275,8 +1554,9 @@ static void photo_picker(void)
     int highlight = 0;
     int window_start = 0;
     bool preview_on = false;
-    const int window_size = 8;
+    const int window_size = 5;
 
+    bool dirty = true;
     while (1)
     {
         if (highlight < window_start)
@@ -1284,83 +1564,23 @@ static void photo_picker(void)
         if (highlight >= window_start + window_size)
             window_start = highlight - window_size + 1;
 
-        consoleSelect(&topScreen);
-        consoleClear();
-        if (preview_on && photo_count > 0)
+        if (dirty)
         {
-            // Rows 0-14 sit under the preview image; info squished below.
-            for (int i = 0; i < 15; i++)
-                printf("\n");
-            const char *name = strrchr(photo_paths[highlight], '/');
-            printf("%s  %ld KB  %s\n", name ? name + 1 : photo_paths[highlight],
-                   photo_sizes[highlight] / 1024,
-                   photo_is_new[highlight] ? "new" : "uploaded");
-            printf("On SD: %d  New: %d  Sel: %d\n", photo_count, new_count,
-                   selected_count());
-            printf("SELECT: preview off\n");
-            printf("START: Upload  B: Back\n");
-            preview_mode_show(highlight);
+            picker_draw_top(highlight, new_count, preview_on);
+            picker_draw_bottom(highlight, window_start, window_size);
+            dirty = false;
         }
-        else
-        {
-            printf("Choose photos\n\n");
-            printf("On SD: %d   New: %d\n", photo_count, new_count);
-            printf("Selected: %d\n\n", selected_count());
-            if (photo_count > 0)
-            {
-                const char *name = strrchr(photo_paths[highlight], '/');
-                printf("%s\n", name ? name + 1 : photo_paths[highlight]);
-                printf("%ld KB, %s\n", photo_sizes[highlight] / 1024,
-                       photo_is_new[highlight] ? "new" : "already uploaded");
-            }
-            else
-            {
-                printf("No photos in %s\n", PHOTO_ROOT);
-                printf("Save photos to SD in the\nCamera app first.\n");
-            }
-            printf("\nTap checkbox to select.\n");
-            printf("SELECT: preview on\n");
-            printf("START: Upload  B: Back\n");
-        }
-
-        consoleSelect(&bottomScreen);
-        consoleClear();
-        printf("Photos (%d selected)\n\n", selected_count());
-        for (int row = 0; row < window_size; row++)
-        {
-            int i = window_start + row;
-            if (i >= photo_count)
-            {
-                printf("\n\n");
-                continue;
-            }
-            const char *name = strrchr(photo_paths[i], '/');
-            printf("%s[%c] %-20.20s%s\n\n", i == highlight ? ">" : " ",
-                   photo_selected[i] ? 'x' : ' ',
-                   name ? name + 1 : photo_paths[i],
-                   photo_is_new[i] ? "" : " done");
-        }
-        printf("[Upload][All new][None][Back]\n");
-        printf("L/R: page\n");
 
         wait_vblank();
         scanKeys();
         u16 keys = keysDown();
+        if (keys)
+            dirty = true;
 
-        if (keys & KEY_SELECT)
-        {
+        if (keys & (KEY_SELECT | KEY_X))
             preview_on = !preview_on;
-            if (preview_on)
-                preview_mode_enter();
-            else
-                preview_mode_exit();
-        }
         if (keys & KEY_B)
-        {
-            if (preview_on)
-                preview_mode_exit();
             return;
-        }
         if (keys & KEY_UP && highlight > 0)
             highlight--;
         if (keys & KEY_DOWN && highlight + 1 < photo_count)
@@ -1375,21 +1595,8 @@ static void photo_picker(void)
         }
         if ((keys & KEY_A) && photo_count > 0)
             photo_selected[highlight] = !photo_selected[highlight];
-        if ((keys & KEY_X) && photo_count > 0)
-        {
-            preview_on = !preview_on;
-            if (preview_on)
-                preview_mode_enter();
-            else
-                preview_mode_exit();
-        }
         if (keys & KEY_START)
         {
-            if (preview_on)
-            {
-                preview_mode_exit();
-                preview_on = false;
-            }
             sync_selected();
             new_count = 0;
             for (int i = 0; i < photo_count; i++)
@@ -1400,52 +1607,39 @@ static void photo_picker(void)
         int tx, ty;
         if (touch_tap(&tx, &ty))
         {
-            int row = ty / 8;
-            if (row >= 2 && row < 2 + window_size * 2)
+            dirty = true;
+            if (ty >= 4 && ty < 4 + window_size * 30)
             {
-                int i = window_start + (row - 2) / 2;
+                int i = window_start + (ty - 4) / 30;
                 if (i < photo_count)
                 {
+                    highlight = i;
                     if (tx < 40)
-                    {
-                        highlight = i;
                         photo_selected[i] = !photo_selected[i];
-                    }
-                    else
-                    {
-                        highlight = i;
-                    }
                 }
             }
-            else if (row == 18)
+            else if (ty >= 162)
             {
                 if (tx < 64)
                 {
-                    if (preview_on)
-                    {
-                        preview_mode_exit();
-                        preview_on = false;
-                    }
                     sync_selected();
                     new_count = 0;
                     for (int i = 0; i < photo_count; i++)
                         if (photo_is_new[i])
                             new_count++;
                 }
-                else if (tx < 128)
+                else if (tx < 126)
                 {
                     for (int i = 0; i < photo_count; i++)
                         photo_selected[i] = photo_is_new[i];
                 }
-                else if (tx < 176)
+                else if (tx < 182)
                 {
                     for (int i = 0; i < photo_count; i++)
                         photo_selected[i] = false;
                 }
                 else
                 {
-                    if (preview_on)
-                        preview_mode_exit();
                     return;
                 }
             }
@@ -1455,22 +1649,24 @@ static void photo_picker(void)
 
 static void test_connection(void)
 {
-    consoleSelect(&topScreen);
-    consoleClear();
-    printf("Testing %s ...\n\n", cfg_server);
+    ui_log_clear("Test connection");
+    ui_bottom_hint(NULL);
+    ui_log("Testing %s ...", cfg_server);
 
     Server srv;
     if (!parse_server(cfg_server, &srv))
     {
-        printf("Bad server address.\n");
+        ui_log("Bad server address.");
+        msg_screen("Test connection", "Bad server address.");
         return;
     }
 
     int sfd = connect_server(&srv);
     if (sfd < 0)
     {
-        printf("Cannot reach the server.\n");
-        printf("Check the address and that\nImmich is running.\n");
+        msg_screen("Test connection",
+                   "Cannot reach the server. Check the address and that "
+                   "Immich is running.");
         return;
     }
 
@@ -1485,42 +1681,35 @@ static void test_connection(void)
         status = read_response(sfd, resp, sizeof(resp));
     close(sfd);
 
+    char body[128];
     if (status == 200)
-        printf("Server is up. Immich answered.\n");
+        snprintf(body, sizeof(body), "Server is up. Immich answered.");
     else
-        printf("Server answered HTTP %d.\n", status);
-    printf("\nPress A or tap to continue.\n");
-
-    while (1)
-    {
-        wait_vblank();
-        scanKeys();
-        int tx, ty;
-        if ((keysDown() & (KEY_A | KEY_B)) || touch_tap(&tx, &ty))
-            break;
-    }
+        snprintf(body, sizeof(body), "Server answered HTTP %d.", status);
+    msg_screen("Test connection", body);
 }
 
 static void unpair(void)
 {
+    char body[320];
+    snprintf(body, sizeof(body),
+             "%s\n\nUpload history is kept. The API key stays valid in "
+             "Immich until revoked there.", cfg_server);
+    ui_bg(ui_top);
+    int y = ui_header(ui_top, "Forget this server?");
+    ui_card(ui_top, 10, y, 236, 192 - y - 10);
+    ui_text_wrap(ui_top, &font12, 20, y + 10, 216, COL_INK, body);
+
+    const Btn btns[] = {
+        {28, 36, 200, 52, "Yes, unpair"},
+        {28, 104, 200, 52, "Cancel"},
+    };
     int highlight = 1; // default to Cancel, destructive action
+    draw_btns(btns, 2, highlight);
     while (1)
     {
-        consoleSelect(&topScreen);
-        consoleClear();
-        printf("Forget this Immich server?\n\n");
-        printf("%s\n\n", cfg_server);
-        printf("Upload history is kept.\n");
-        printf("The API key stays valid in\nImmich until revoked there.\n");
-
-        consoleSelect(&bottomScreen);
-        consoleClear();
-        printf("\n");
-        draw_button("Yes, unpair", highlight == 0);
-        draw_button("Cancel", highlight == 1);
-
-        int choice = wait_button(2, 1, &highlight);
-        if (choice == -3)
+        int choice = wait_choice(btns, 2, 1, &highlight);
+        if (choice <= -3)
             continue;
         if (choice == 0)
         {
@@ -1532,56 +1721,159 @@ static void unpair(void)
     }
 }
 
+// Opens the official Nintendo DSi Camera app via the launcher warmboot
+// autoload request (TLNC at 0x02000300, GBATEK "DSi Autoload on Warmboot").
+// Unlaunch and the stock launcher both honor it on reset. Camera title ID
+// is 00030005-484E49xx, xx = region; look the region up in the title list
+// the launcher leaves at 0x02FFD800, default to US (HNIE).
+static void open_system_title(u32 high, u32 prefix, const char *label)
+{
+    ui_log_clear(label);
+    ui_bottom_hint(NULL);
+    ui_log("Opening %s...", label);
+
+    u32 low = prefix | 0x45; // default region: E (North America)
+    const u8 *titles = (const u8 *)0x02FFD800;
+    int count = titles[0];
+    if (count > 0x76)
+        count = 0;
+    for (int i = 0; i < count; i++)
+    {
+        const u32 *id = (const u32 *)(titles + 0x50 + i * 8);
+        if (id[1] == high && (id[0] & 0xFFFFFF00) == prefix)
+        {
+            low = id[0];
+            break;
+        }
+    }
+
+    volatile u32 *req = (volatile u32 *)0x02000300;
+    for (int i = 0; i < 8; i++)
+        req[i] = 0;
+    req[0] = 0x434E4C54; // "TLNC"
+    req[1] = 0x1801;     // version 1, CRC length 0x18
+    req[2] = low;        // old title
+    req[3] = high;
+    req[4] = low;        // new title
+    req[5] = high;
+    req[6] = 0x17;       // valid, DSiWare boottype
+    u16 crc = 0xFFFF;
+    const u8 *data = (const u8 *)(req + 2);
+    for (int i = 0; i < 24; i++)
+    {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xA001 : 0);
+    }
+    req[1] |= (u32)crc << 16;
+
+    // Clear any stale Unlaunch path-autoload so TLNC decides.
+    memset((void *)0x02000800, 0, 0x400);
+    DC_FlushRange((void *)0x02000300, 0x100);
+    DC_FlushRange((void *)0x02000800, 0x400);
+
+    systemReboot(); // DSi only; sets the warmboot flag and resets
+    while (1)
+        wait_vblank();
+}
+
+static void open_dsi_camera(void)
+{
+    open_system_title(0x00030005, 0x484E4900, "DSi Camera"); // HNIx
+}
+
+static void open_wifi_settings(void)
+{
+    // System Settings; Wi-Fi setup lives under Internet there.
+    open_system_title(0x00030015, 0x484E4200, "System Settings"); // HNBx
+}
+
+static bool confirm_exit(void)
+{
+    ui_bg(ui_top);
+    ui_header(ui_top, "Exit DSimmich?");
+    ui_card(ui_top, 10, 52, 236, 80);
+    ui_text_wrap(ui_top, &font12, 20, 66, 216, COL_INK,
+                 "Your pairing and upload history stay saved.");
+    const Btn btns[] = {
+        {28, 36, 200, 52, "Exit"},
+        {28, 104, 200, 52, "Cancel"},
+    };
+    int highlight = 1; // Cancel by default
+    draw_btns(btns, 2, highlight);
+    while (1)
+    {
+        int choice = wait_choice(btns, 2, 1, &highlight);
+        if (choice == 0)
+            return true;
+        if (choice == 1 || choice == -1)
+            return false;
+    }
+}
+
 // --------------------------------------------------------------------- main
 
 int main(int argc, char **argv)
 {
-    videoSetMode(MODE_0_2D);
-    videoSetModeSub(MODE_0_2D);
-    vramSetBankA(VRAM_A_MAIN_BG);
-    vramSetBankC(VRAM_C_SUB_BG);
-
-    consoleInit(&topScreen, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0,
-                true, true);
-    consoleInit(&bottomScreen, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 3,
-                false, true);
-
-    consoleSelect(&topScreen);
-    printf("DSimmich\n");
-    printf("DSi photos to Immich\n\n");
+    (void)argc;
+    (void)argv;
+    ui_init();
+    ui_log_clear("DSimmich");
+    ui_bottom_hint(NULL);
+    ui_log("DSi photos to Immich");
 
     if (!isDSiMode())
-        printf("Warning: DS mode.\nWPA2 and SD need DSi mode.\n\n");
+        ui_log("Warning: DS mode. WPA2 and SD need DSi mode.");
 
     if (!fatInitDefault())
     {
-        printf("Cannot read the SD card.\n");
-        printf("Launch from the SD card\nin DSi mode.\n");
+        ui_log("Cannot read the SD card. Launch from the SD card in DSi "
+               "mode.");
         goto exit_loop;
     }
+    if (isDSiMode())
+        nand_ok = nandInit(true); // read-only system memory photos
 
-    printf("Initializing Wi-Fi...\n");
+    ui_log("Initializing Wi-Fi...");
     if (!Wifi_InitDefault(INIT_ONLY | WIFI_ATTEMPT_DSI_MODE))
     {
-        printf("Cannot initialize Wi-Fi.\n");
+        ui_log("Cannot initialize Wi-Fi.");
         goto exit_loop;
     }
 
-    if (!wifi_connect())
-        goto exit_loop;
+    while (!wifi_connect())
+    {
+        ui_bg(ui_top);
+        ui_header(ui_top, "Wi-Fi");
+        ui_card(ui_top, 10, 52, 236, 96);
+        ui_text_wrap(ui_top, &font12, 20, 66, 216, COL_INK,
+                     "Could not connect to a saved network. Check the "
+                     "network is in range, or set it up in System "
+                     "Settings under Internet. Slots 4-6 support WPA2.");
+        const Btn btns[] = {
+            {8, 8, 116, 52, "Retry"},
+            {132, 8, 116, 52, "Wi-Fi settings"},
+            {8, 68, 240, 52, "Exit"},
+        };
+        int highlight = 0;
+        draw_btns(btns, 3, highlight);
+        int choice;
+        do
+        {
+            choice = wait_choice(btns, 3, 2, &highlight);
+        } while (choice <= -3);
+        if (choice == 1)
+            open_wifi_settings();
+        if (choice != 0)
+            goto exit_loop;
+        ui_log_clear("DSimmich");
+        ui_bottom_hint(NULL);
+    }
 
     load_config();
 
     {
-        static const char *labels[] = {
-            "Sync new photos",
-            "Choose photos",
-            "Test connection",
-            "Setup / pairing",
-            "Unpair",
-            "Exit",
-        };
-        const int count = 6;
+        int page = 0;
         int highlight = 0;
 
         while (1)
@@ -1589,37 +1881,116 @@ int main(int argc, char **argv)
             bool have_config = cfg_server[0] != '\0';
             int new_count = have_config ? scan_photos() : 0;
 
-            consoleSelect(&topScreen);
-            consoleClear();
-            printf("DSimmich\n\n");
+            // Top: status card.
+            ui_bg(ui_top);
+            int y = ui_header(ui_top, "DSimmich");
             if (have_config)
             {
-                printf("Server:\n%s\n\n", cfg_server);
-                printf("Photos on SD: %d\n", photo_count);
-                printf("New, not uploaded: %d\n", new_count);
+                ui_text(ui_top, &font12, 14, y, COL_MUTED, "Connected to");
+                y += 18;
+                y += ui_text_wrap(ui_top, &font15b, 14, y, 228, COL_INK,
+                                  cfg_server);
+                y += 10;
+                char line[80];
+                ui_circle(ui_top, 22, y + 8, 6, UI_RGB(15, 20, 27));
+                snprintf(line, sizeof(line), "%d photos on %s", photo_count,
+                         source_nand ? "system memory" : "SD card");
+                ui_text(ui_top, &font12, 38, y, COL_INK, line);
+                y += 24;
+                ui_circle(ui_top, 22, y + 8, 6, COL_BLUE);
+                snprintf(line, sizeof(line), "%d new", new_count);
+                ui_text(ui_top, &font12, 38, y, COL_INK, line);
+                y += 24;
+                ui_circle(ui_top, 22, y + 8, 6, UI_RGB(15, 20, 27));
+                snprintf(line, sizeof(line), "%d already uploaded",
+                         photo_count - new_count);
+                ui_text(ui_top, &font12, 38, y, COL_INK, line);
             }
             else
             {
-                printf("Not set up yet.\n\n");
-                printf("Tap Setup / pairing to\nconnect your Immich server.\n");
+                ui_card(ui_top, 10, y, 236, 96);
+                ui_text_wrap(ui_top, &font12, 20, y + 10, 216, COL_INK,
+                             "Not set up yet. Tap Setup / pairing to "
+                             "connect your Immich server.");
             }
-            printf("\nTap a button, or D-pad + A.\n");
+            char footer[48];
+            snprintf(footer, sizeof(footer), "Menu %d/2    L/R: swap menu",
+                     page + 1);
+            ui_text(ui_top, &font10, 14, 176, COL_MUTED, footer);
 
-            consoleSelect(&bottomScreen);
-            consoleClear();
-            for (int i = 0; i < count; i++)
-                draw_button(labels[i], i == highlight);
+            // Bottom: pill grid. Page 1 is 2x3 like the mockup; page 2
+            // uses wide pills since labels are longer.
+            char source_label[40];
+            snprintf(source_label, sizeof(source_label), "Source: %s",
+                     source_nand ? "System memory" : "SD card");
+            const Btn btns1[] = {
+                {8, 8, 116, 52, "Sync new photos"},
+                {132, 8, 116, 52, "Choose photos"},
+                {8, 68, 116, 52, "Test connection"},
+                {132, 68, 116, 52, "Setup / pairing"},
+                {8, 128, 116, 52, "Unpair"},
+                {132, 128, 116, 52, "Exit"},
+            };
+            const Btn btns2[] = {
+                {8, 8, 116, 52, "Open DSi Camera"},
+                {132, 8, 116, 52, source_label},
+                {8, 68, 116, 52, "Wi-Fi settings"},
+                {132, 68, 116, 52, "Exit"},
+            };
+            const Btn *btns = page == 0 ? btns1 : btns2;
+            int count = page == 0 ? 6 : 4;
+            int cols = 2;
+            if (highlight >= count)
+                highlight = 0;
+            draw_btns(btns, count, highlight);
 
-            int choice = wait_button(count, 0, &highlight);
-            if (choice == -3)
+            int choice = wait_choice(btns, count, cols, &highlight);
+            if (choice == -4 || choice == -5)
+            {
+                page ^= 1;
+                highlight = 0;
                 continue;
-            if (choice == -2 || choice == 5)
-                break;
+            }
+            if (choice == -2)
+            {
+                if (confirm_exit())
+                    break;
+                continue;
+            }
             if (choice < 0)
                 continue;
-
-            consoleSelect(&topScreen);
-            consoleClear();
+            if (page == 1)
+            {
+                if (choice == 0)
+                    open_dsi_camera();
+                if (choice == 2)
+                    open_wifi_settings();
+                if (choice == 3)
+                {
+                    if (confirm_exit())
+                        break; // Exit
+                    continue;
+                }
+                // Toggle photo source, saved in config.
+                if (!source_nand && !nand_ok)
+                {
+                    msg_screen("Photo source",
+                               "System memory unavailable. NAND mount "
+                               "failed.");
+                }
+                else
+                {
+                    source_nand = !source_nand;
+                    save_config();
+                }
+                continue;
+            }
+            if (choice == 5)
+            {
+                if (confirm_exit())
+                    break;
+                continue;
+            }
 
             if (choice == 3)
             {
@@ -1628,17 +1999,9 @@ int main(int argc, char **argv)
             }
             if (!have_config)
             {
-                printf("Set up first.\n\n");
-                printf("Tap Setup / pairing.\n");
-                printf("\nPress A or tap.\n");
-                while (1)
-                {
-                    wait_vblank();
-                    scanKeys();
-                    int tx, ty;
-                    if ((keysDown() & KEY_A) || touch_tap(&tx, &ty))
-                        break;
-                }
+                msg_screen("Set up first",
+                           "Tap Setup / pairing to connect your Immich "
+                           "server.");
                 continue;
             }
 
@@ -1648,18 +2011,11 @@ int main(int argc, char **argv)
                     scan_photos();
                     if (selected_count() == 0)
                     {
-                        printf("Nothing new to upload.\n");
-                        printf("All %d photos are already\nin Immich.\n",
-                               photo_count);
-                        printf("\nPress A or tap.\n");
-                        while (1)
-                        {
-                            wait_vblank();
-                            scanKeys();
-                            int tx, ty;
-                            if ((keysDown() & KEY_A) || touch_tap(&tx, &ty))
-                                break;
-                        }
+                        char body[128];
+                        snprintf(body, sizeof(body),
+                                 "Nothing new to upload. All %d photos "
+                                 "are already in Immich.", photo_count);
+                        msg_screen("Sync new photos", body);
                     }
                     else
                     {
@@ -1680,8 +2036,7 @@ int main(int argc, char **argv)
     }
 
 exit_loop:
-    consoleSelect(&topScreen);
-    printf("\nPress START to exit.\n");
+    ui_bottom_hint("START: exit");
     while (1)
     {
         wait_vblank();
