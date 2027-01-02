@@ -1,7 +1,5 @@
 # DSimmich
 
-Status: pending hardware test
-
 Upload Nintendo DSi Camera photos from the SD card to a self-hosted
 [Immich](https://immich.app) server, straight from the DSi.
 
